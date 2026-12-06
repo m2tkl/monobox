@@ -20,6 +20,7 @@ pub struct ConfigPayload {
     pub inbox_ignore_file_names: Vec<String>,
     pub setup_complete: bool,
     pub theme_preference: Option<String>,
+    pub sidebar_action_order: Option<Vec<String>>,
     pub app_window_opacity: f64,
     pub focus_app_shortcut: String,
     pub new_memo_shortcut: String,
@@ -51,6 +52,11 @@ pub struct DefaultStoragePaths {
 #[derive(serde::Deserialize)]
 pub struct ThemePreferenceArgs {
     pub mode: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SidebarActionOrderArgs {
+    pub order: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -91,6 +97,7 @@ fn build_config_payload(config: crate::config::AppConfig, mcp_server_url: &str) 
         inbox_ignore_file_names: config.inbox_ignore_file_names,
         setup_complete: config.setup_complete,
         theme_preference: config.theme_preference,
+        sidebar_action_order: config.sidebar_action_order,
         app_window_opacity: config.app_window_opacity,
         focus_app_shortcut: config.focus_app_shortcut,
         new_memo_shortcut: config.new_memo_shortcut,
@@ -319,6 +326,21 @@ pub fn set_theme_preference(
     let mut config = load_config(proj_dirs.config_dir(), proj_dirs.data_dir())?;
     config.theme_preference = Some(args.mode);
 
+    save_config(&config, &config_path)?;
+
+    Ok(build_config_payload(config, &mcp_server_info.url))
+}
+
+#[command]
+pub fn set_sidebar_action_order(
+    args: SidebarActionOrderArgs,
+    mcp_server_info: State<McpServerInfo>,
+) -> Result<ConfigPayload, String> {
+    let proj_dirs = ProjectDirs::from("com", "m2tkl", "monobox")
+        .ok_or_else(|| "Failed to determine project directories".to_string())?;
+    let config_path = proj_dirs.config_dir().join("config.json");
+    let mut config = load_config(proj_dirs.config_dir(), proj_dirs.data_dir())?;
+    config.sidebar_action_order = Some(args.order);
     save_config(&config, &config_path)?;
 
     Ok(build_config_payload(config, &mcp_server_info.url))

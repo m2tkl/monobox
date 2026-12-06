@@ -55,6 +55,7 @@ describe('pinned tab route navigation', () => {
     const store = useOpenPagesStore(pinia);
     vi.stubGlobal('useRoute', useRoute);
     vi.stubGlobal('useRouter', useRouter);
+    vi.stubGlobal('useToast', () => ({ add: vi.fn() }));
     vi.stubGlobal('computed', computed);
     vi.stubGlobal('ref', ref);
     let palette!: ReturnType<typeof useSearchPalette>;

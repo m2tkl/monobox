@@ -1,5 +1,35 @@
 <template>
   <section class="open-pages">
+    <ul
+      v-if="focusMemos.length"
+      class="open-pages__list open-pages__focus-list"
+      aria-label="Focus memos"
+    >
+      <li
+        v-for="memo in focusMemos"
+        :key="memo.slug_title"
+        class="open-pages__focus-item"
+      >
+        <MemoLinkRow
+          class="open-pages__tab-link"
+          :class="{ 'open-pages__tab-link--selected': isFocusMemoActive(memo.slug_title) }"
+          :to="getTabPageLocation(workspaceSlug, { memoSlug: memo.slug_title, title: memo.title })"
+          :memo-title="memo.title"
+          :active="isFocusMemoActive(memo.slug_title)"
+          :aria-current="isFocusMemoActive(memo.slug_title) ? 'page' : undefined"
+          @click.prevent="selectFocusMemo(memo)"
+        />
+        <span class="open-pages__focus-action absolute inset-y-0 right-1 flex items-center justify-center">
+          <IconButton
+            :icon="iconKey.success"
+            aria-label="Done for today"
+            :title="`Done for today: ${memo.title}`"
+            :disabled="pendingFocusMemos.has(`${workspaceSlug}/${memo.slug_title}`)"
+            @click="markDoneForToday(memo.slug_title)"
+          />
+        </span>
+      </li>
+    </ul>
     <ul class="open-pages__list">
       <li
         v-for="tab in tabs"
@@ -60,21 +90,30 @@ import { useOpenPagesStore } from './openPagesStore';
 
 import IconButton from '~/app/elements/IconButton.vue';
 import MemoLinkRow from '~/app/scaffold/SidebarMenu/MemoLinkRow.vue';
+import { command } from '~/resources/command';
+import { handleError } from '~/utils/error';
 import { iconKey } from '~/utils/icon';
 
-const props = defineProps<{
+type FocusMemo = { slug_title: string; title: string };
+
+const props = withDefaults(defineProps<{
   workspaceSlug: string;
-}>();
+  focusMemos?: FocusMemo[];
+}>(), { focusMemos: () => [] });
 
 const route = useRoute();
 const router = useRouter();
+const toast = useToast();
 const openPagesStore = useOpenPagesStore();
 const { tabs: allTabs, activeTabIds } = storeToRefs(openPagesStore);
 const draggedTabId = ref<string | null>(null);
 const dropTabId = ref<string | null>(null);
 const dropPosition = ref<'before' | 'after' | null>(null);
+const pendingFocusMemos = ref(new Set<string>());
 
-const tabs = computed(() => allTabs.value.filter(tab => tab.workspaceSlug === props.workspaceSlug));
+const workspaceTabs = computed(() => allTabs.value.filter(tab => tab.workspaceSlug === props.workspaceSlug));
+const focusMemoSlugs = computed(() => new Set(props.focusMemos.map(memo => memo.slug_title)));
+const tabs = computed(() => workspaceTabs.value.filter(tab => !tab.memoSlug || !focusMemoSlugs.value.has(tab.memoSlug)));
 const activeTabId = computed(() => (
   isStandaloneWorkspaceView(route, props.workspaceSlug)
     ? null
@@ -85,8 +124,38 @@ function getTabLocation(tab: OpenTab) {
   return getTabPageLocation(props.workspaceSlug, tab);
 }
 
+function isFocusMemoActive(memoSlug: string) {
+  return route.path === getTabPageLocation(props.workspaceSlug, { memoSlug, title: '' });
+}
+
+async function selectFocusMemo(memo: FocusMemo) {
+  const existing = workspaceTabs.value.find(tab => tab.memoSlug === memo.slug_title);
+  if (existing) {
+    await selectTab(existing.id);
+    return;
+  }
+  openPagesStore.openOrActivatePageTab(props.workspaceSlug, { memoSlug: memo.slug_title, title: memo.title });
+  await router.replace(getTabPageLocation(props.workspaceSlug, { memoSlug: memo.slug_title, title: memo.title }));
+}
+
+async function markDoneForToday(memoSlug: string) {
+  const workspaceSlug = props.workspaceSlug;
+  const key = `${workspaceSlug}/${memoSlug}`;
+  if (pendingFocusMemos.value.has(key)) return;
+  pendingFocusMemos.value.add(key);
+  try {
+    await command.focusDailyState.markDoneForToday(workspaceSlug, memoSlug);
+  }
+  catch (error) {
+    toast.add({ title: 'Failed to mark done for today.', description: handleError(error).message, color: 'error' });
+  }
+  finally {
+    pendingFocusMemos.value.delete(key);
+  }
+}
+
 async function selectTab(tabId: string) {
-  const tab = tabs.value.find(item => item.id === tabId);
+  const tab = workspaceTabs.value.find(item => item.id === tabId);
   if (!tab) return;
 
   openPagesStore.activate(props.workspaceSlug, tabId);
@@ -152,6 +221,13 @@ function onDrop(targetTabId: string) {
   margin-top: 0.125rem;
 }
 
+.open-pages__focus-list {
+  border-bottom: 1px solid var(--color-border-light);
+  margin-bottom: 0.375rem;
+  padding-bottom: 0.375rem;
+}
+
+.open-pages__focus-item,
 .open-pages__drop-target {
   position: relative;
 }
@@ -172,12 +248,14 @@ function onDrop(targetTabId: string) {
   padding-right: 1.5rem;
 }
 
+.open-pages__focus-item:hover :deep(.open-pages__tab-link),
 .open-pages__drop-target:hover :deep(.open-pages__tab-link) {
   background-color: var(--color-sidebar-item-hover);
   color: var(--color-text-primary);
 }
 
-.open-pages__drop-target :deep(.open-pages__tab-link--selected),
+:deep(.open-pages__tab-link--selected),
+.open-pages__focus-item:hover :deep(.open-pages__tab-link--selected),
 .open-pages__drop-target:hover :deep(.open-pages__tab-link--selected) {
   background-color: var(--color-sidebar-item-active);
   color: var(--color-text-primary);

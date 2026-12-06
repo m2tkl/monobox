@@ -20,6 +20,7 @@ describe('tab pinning interaction', () => {
     const replace = vi.fn();
     vi.stubGlobal('useRoute', () => ({ path: '/workspace/memo', query: {} }));
     vi.stubGlobal('useRouter', () => ({ replace }));
+    vi.stubGlobal('useToast', () => ({ add: vi.fn() }));
     vi.stubGlobal('computed', computed);
     vi.stubGlobal('ref', ref);
     const wrapper = shallowMount(OpenPagesList, {

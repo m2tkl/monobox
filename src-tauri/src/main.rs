@@ -110,6 +110,7 @@ fn main() {
             commands::config::get_mcp_server_info,
             commands::config::regenerate_mcp_server_token,
             commands::config::set_theme_preference,
+            commands::config::set_sidebar_action_order,
             commands::config::set_app_window_opacity,
             commands::config::set_selection_copy_format,
             commands::config::set_inbox_ignore_file_names,

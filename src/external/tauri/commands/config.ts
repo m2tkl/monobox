@@ -7,6 +7,7 @@ export type AppConfigPayload = {
   inbox_ignore_file_names: string[];
   setup_complete: boolean;
   theme_preference?: string | null;
+  sidebar_action_order: string[] | null;
   app_window_opacity: number;
   focus_app_shortcut: string;
   new_memo_shortcut: string;
@@ -61,6 +62,10 @@ export const configCommand = {
 
   setThemePreference: async (mode: string) => {
     return await invokeCommand<AppConfigPayload>('set_theme_preference', { mode });
+  },
+
+  setSidebarActionOrder: async (order: readonly string[]) => {
+    return await invokeCommand<AppConfigPayload>('set_sidebar_action_order', { order });
   },
 
   setAppWindowOpacity: async (opacity: number) => {

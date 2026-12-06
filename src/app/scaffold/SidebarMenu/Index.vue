@@ -15,7 +15,7 @@
           <div
             v-for="action in orderedActions"
             :key="action.key"
-            draggable="true"
+            :draggable="actionOrderReady"
             class="sidebar-primary-item"
             :class="{
               'is-dragging': draggedActionKey === action.key,
@@ -53,6 +53,7 @@
         <OpenPagesList
           v-if="workspaceSlug"
           :workspace-slug="workspaceSlug"
+          :focus-memos="activeFocusMemos"
         />
       </div>
 
@@ -102,6 +103,8 @@ import {
   KANBAN_PAGE,
 } from '~/app/features/open-pages/openPages';
 import ThemeToggle from '~/app/scaffold/ThemeToggle.vue';
+import { configCommand } from '~/external/tauri/commands/config';
+import { handleError } from '~/utils/error';
 import { iconKey } from '~/utils/icon';
 import { getEncodedWorkspaceSlugFromPath } from '~/utils/route';
 
@@ -114,10 +117,15 @@ defineEmits<{
 
 const route = useRoute();
 const router = useRouter();
+const toast = useToast();
 const focusListVM = useFocusListReadModel();
 const workspaceSlug = computed(() => getEncodedWorkspaceSlugFromPath(route) || '');
-const activeFocusCount = computed(() => focusListVM.value.data.activeItems.length);
-const actionOrder = ref<SidebarActionKey[]>([...DEFAULT_SIDEBAR_ACTION_ORDER]);
+const activeFocusMemos = computed(() => focusListVM.value.data.activeItems);
+const activeFocusCount = computed(() => activeFocusMemos.value.length);
+const actionOrder = useState<SidebarActionKey[]>(
+  'sidebar-action-order',
+  () => [...DEFAULT_SIDEBAR_ACTION_ORDER],
+);
 const actionOrderReady = ref(false);
 const draggedActionKey = ref<SidebarActionKey | null>(null);
 const dropActionKey = ref<SidebarActionKey | null>(null);
@@ -148,6 +156,7 @@ const clearActionDragState = () => {
 };
 
 const onActionDragStart = (key: SidebarActionKey) => {
+  if (!actionOrderReady.value) return;
   draggedActionKey.value = key;
 };
 
@@ -161,7 +170,7 @@ const onActionDragOver = (event: DragEvent, key: SidebarActionKey) => {
   dropPosition.value = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
 };
 
-const onActionDrop = (targetKey: SidebarActionKey) => {
+const onActionDrop = async (targetKey: SidebarActionKey) => {
   if (!draggedActionKey.value || !dropPosition.value) {
     clearActionDragState();
     return;
@@ -174,21 +183,46 @@ const onActionDrop = (targetKey: SidebarActionKey) => {
     dropPosition.value,
   );
   clearActionDragState();
+
+  try {
+    await configCommand.setSidebarActionOrder(actionOrder.value);
+  }
+  catch (error) {
+    toast.add({
+      title: 'Failed to save sidebar order.',
+      description: handleError(error).message,
+      color: 'error',
+    });
+  }
 };
 
-onMounted(() => {
-  const storedOrder = typeof localStorage === 'undefined'
-    ? null
-    : localStorage.getItem(SIDEBAR_ACTION_ORDER_STORAGE_KEY);
-  actionOrder.value = parseSidebarActionOrder(storedOrder);
-  actionOrderReady.value = true;
-});
-
-watch(actionOrder, (order) => {
-  if (actionOrderReady.value && typeof localStorage !== 'undefined') {
-    localStorage.setItem(SIDEBAR_ACTION_ORDER_STORAGE_KEY, JSON.stringify(order));
+onMounted(async () => {
+  try {
+    const config = await configCommand.get();
+    if (config.sidebar_action_order) {
+      actionOrder.value = parseSidebarActionOrder(JSON.stringify(config.sidebar_action_order));
+    }
+    else {
+      const storedOrder = typeof localStorage === 'undefined'
+        ? null
+        : localStorage.getItem(SIDEBAR_ACTION_ORDER_STORAGE_KEY);
+      actionOrder.value = parseSidebarActionOrder(storedOrder);
+      if (storedOrder) {
+        await configCommand.setSidebarActionOrder(actionOrder.value);
+      }
+    }
   }
-}, { deep: true });
+  catch (error) {
+    toast.add({
+      title: 'Failed to load sidebar order.',
+      description: handleError(error).message,
+      color: 'error',
+    });
+  }
+  finally {
+    actionOrderReady.value = true;
+  }
+});
 </script>
 
 <style scoped>

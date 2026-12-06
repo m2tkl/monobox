@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub setup_complete: bool,
     #[serde(default)]
     pub theme_preference: Option<String>,
+    #[serde(default)]
+    pub sidebar_action_order: Option<Vec<String>>,
     #[serde(default = "default_app_window_opacity")]
     pub app_window_opacity: f64,
     #[serde(default = "default_focus_app_shortcut")]
@@ -78,6 +80,7 @@ impl Default for AppConfig {
             inbox_ignore_file_names: default_inbox_ignore_file_names(),
             setup_complete: false,
             theme_preference: None,
+            sidebar_action_order: None,
             app_window_opacity: default_app_window_opacity(),
             focus_app_shortcut: default_focus_app_shortcut(),
             new_memo_shortcut: default_new_memo_shortcut(),
@@ -180,6 +183,32 @@ pub fn save_config(config: &AppConfig, config_path: &PathBuf) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::{default_focus_app_shortcut, default_new_memo_shortcut, AppConfig};
+
+    #[test]
+    fn sidebar_action_order_survives_config_reload() {
+        let directory = std::env::temp_dir()
+            .join(format!("monobox-sidebar-config-test-{}", uuid::Uuid::new_v4()));
+        let config = super::load_config(&directory, &directory).unwrap();
+        let order = serde_json::json!(["calendar", "focus", "bookmarks", "kanban", "files"]);
+        let mut value = serde_json::to_value(config).unwrap();
+        value["sidebar_action_order"] = order.clone();
+        let config: AppConfig = serde_json::from_value(value).unwrap();
+        super::save_config(&config, &directory.join("config.json")).unwrap();
+
+        let reloaded = super::load_config(&directory, &directory).unwrap();
+        let saved = serde_json::to_value(reloaded).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(saved.get("sidebar_action_order"), Some(&order));
+    }
+
+    #[test]
+    fn older_config_without_sidebar_action_order_still_loads() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value.as_object_mut().unwrap().remove("sidebar_action_order");
+
+        let config: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(config.sidebar_action_order, None);
+    }
 
     #[test]
     fn app_config_defaults_use_modifier_alt_shift_global_shortcuts() {
