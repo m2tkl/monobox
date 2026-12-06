@@ -15,7 +15,35 @@ Example Codex config in `~/.codex/config.toml`:
 url = "http://127.0.0.1:38453/mcp/<token>"
 ```
 
-When monobox is running on Windows and the MCP client is running inside WSL, `127.0.0.1` from the client points at WSL, not Windows. Set the monobox app config on Windows like this, restart monobox, then use the displayed URL in the WSL-side client:
+## Protocol compatibility
+
+The read-only tools support the `2026-07-28` request metadata and discovery flow, alongside initialization-based clients using `2025-11-25`, `2025-06-18`, `2025-03-26` and the original `2024-11-05` tool flow. The HTTP endpoint is Streamable HTTP with JSON responses, not the deprecated HTTP+SSE transport. No session ID is required or issued. GET to the MCP endpoint returns 405 because this server does not provide an independent SSE stream.
+
+- Older clients still send `initialize` followed by `notifications/initialized`. A supported requested version is echoed; an unknown requested version falls back to `2025-11-25`. The original fallback for a missing version remains `2024-11-05`.
+- Modern clients use `server/discover` or call tools directly with `params._meta` containing `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`. HTTP requests also need matching `MCP-Protocol-Version`, `Mcp-Method`, and (for `tools/call`) `Mcp-Name` headers. Discovery advertises supported versions; results include `resultType`, server identity, and cache metadata where required.
+- Tool names, arguments and JSON text payloads remain unchanged. Before `2026-07-28`, array results are returned in the text content without an invalid array-valued `structuredContent`. Object results retain `structuredContent`; modern results may use arrays there too. Tool execution errors use `isError: true` so Agents can read and correct them.
+- The `2025-03-26` HTTP flow also accepts JSON-RPC batches; later revisions use individual requests. Notifications receive no JSON-RPC reply (HTTP 202 with an empty body).
+
+The standalone stdio binary can be built with `cargo build --manifest-path src-tauri/Cargo.toml --bin monobox-mcp`. Use its absolute executable path as the client's `command`. It uses newline-delimited JSON as required by MCP. For compatibility with existing custom clients, it also accepts the former monobox `Content-Length` framing and responds using the incoming message's framing. Logs stay on stderr. The binary must run on the machine where the monobox configuration and database live; running it in WSL does not connect to the Windows app's storage. Use HTTP for a WSL Agent accessing Windows monobox.
+
+HTTP and stdio requests are limited to 1 MiB. HTTP headers are bounded, reads have a timeout, and both Content-Length and chunked request bodies are accepted. Browser Origin headers are restricted to HTTP origins for the listener's IP or localhost at its port; CLI clients without an Origin header are accepted. The tokenized URL still controls endpoint access.
+
+Protocol references: [discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover), [HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio).
+
+## Windows host with a WSL client
+
+The destination depends on WSL's network mode. A successful connection from Windows or macOS does not verify the WSL-to-Windows path.
+
+- **Mirrored networking:** use `127.0.0.1` to reach Windows from WSL. The default monobox bind address can remain `127.0.0.1`.
+- **WSL2 NAT:** use the Windows host address from the default route, and make monobox listen on that interface. In WSL, run:
+
+```sh
+ip -4 route show default
+```
+
+Use the address following `via` as `<windows-host-ip>`. Do not use the nameserver from `/etc/resolv.conf`: with DNS tunneling it can be a virtual DNS endpoint rather than the Windows host. VPNs and network restarts can also change routes and host addresses.
+
+For NAT, update the following fields in the existing Windows monobox `config.json` (do not replace the other fields), restart monobox, then update the WSL Agent's MCP URL:
 
 ```json
 {
@@ -24,7 +52,39 @@ When monobox is running on Windows and the MCP client is running inside WSL, `12
 }
 ```
 
-You can usually find `<windows-host-ip>` from WSL with `awk '/nameserver/ { print $2; exit }' /etc/resolv.conf`. Windows Firewall must allow inbound TCP access to the configured MCP port, which defaults to `38453`.
+`mcp_bind_host` controls which interface accepts connections; `mcp_url_host` only controls the displayed URL. Setting only `mcp_url_host` does not enable remote access. `0.0.0.0` accepts IPv4 connections on all interfaces; constrain the Windows Firewall rule to the WSL network and the configured TCP port (default `38453`).
+
+If a previously working connection stops, check the layers in order:
+
+1. On Windows, confirm monobox is running and inspect the listener in PowerShell:
+
+   ```powershell
+   Get-NetTCPConnection -State Listen -LocalPort 38453 | Select-Object LocalAddress,LocalPort,OwningProcess
+   ```
+
+   For NAT, a listener bound only to `127.0.0.1` cannot accept requests to the Windows host IP. No listener indicates an app startup/bind problem, not an MCP version mismatch.
+
+2. In WSL, compare the Agent URL's host with the current default route (NAT) or `127.0.0.1` (mirrored). Check the token against the running app's settings, especially after regenerating a URL. Use the same token when checking from Windows and WSL.
+3. Test HTTP without a proxy, using the URL from settings with the correct WSL-reachable host. Keep the token private:
+
+   ```bash
+   read -r -s -p 'MCP URL: ' MONOBOX_MCP_URL; echo
+   curl --noproxy '*' --connect-timeout 5 --max-time 10 -sS -i "$MONOBOX_MCP_URL/health"
+   curl --noproxy '*' --connect-timeout 5 --max-time 10 -sS -i \
+     -H 'Content-Type: application/json' \
+     -H 'Accept: application/json, text/event-stream' \
+     --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"wsl-diagnostic","version":"1"}}}' \
+     "$MONOBOX_MCP_URL"
+   unset MONOBOX_MCP_URL
+   ```
+
+   - Refused connection: check listener, address and port.
+   - Timeout: check routing, VPN and firewall rules.
+   - `404` from `/health`: check the URL path/token and whether another monobox instance owns the port.
+   - Health succeeds but initialization fails: inspect the HTTP status and JSON-RPC error for a protocol/transport problem.
+   - Both succeed but the Agent fails: compare its URL, proxy bypass, enabled state and startup error, then restart its MCP connection after monobox is running. WSL's `autoProxy` can inherit Windows proxy settings; ensure the local/Windows destination bypasses the proxy in the Agent process too.
+
+See Microsoft's [WSL networking guide](https://learn.microsoft.com/en-us/windows/wsl/networking) for NAT, mirrored networking, DNS tunneling and proxy behavior. Changing MCP protocol versions cannot repair a failed TCP connection.
 
 ## Tools
 

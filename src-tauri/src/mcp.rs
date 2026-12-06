@@ -1,16 +1,20 @@
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::thread;
 
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::config::{load_config, AppConfig};
 use crate::database::get_conn;
 use crate::repositories::{FileRepository, LinkRepository, MemoRepository, WorkspaceRepository};
 
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+mod http;
+mod protocol;
+use http::handle_http_connection;
+pub use protocol::{
+    handle_json_rpc_request, handle_rpc_batch, parse_rpc_request, rpc_error_response, RpcError,
+    RpcRequest, MCP_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS,
+};
 
 #[derive(Debug, serde::Serialize, Clone)]
 pub struct McpServerInfo {
@@ -37,21 +41,6 @@ impl fmt::Display for McpServerError {
 }
 
 impl std::error::Error for McpServerError {}
-
-#[derive(Debug, Deserialize)]
-pub struct RpcRequest {
-    #[allow(dead_code)]
-    pub jsonrpc: String,
-    pub id: Option<Value>,
-    pub method: String,
-    pub params: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ToolCallParams {
-    name: String,
-    arguments: Option<Value>,
-}
 
 pub fn build_server_info(config: &AppConfig) -> McpServerInfo {
     let token = config.mcp_token.clone();
@@ -108,51 +97,8 @@ pub fn spawn_http_server(config: AppConfig) -> Result<(), McpServerError> {
     Ok(())
 }
 
-pub fn handle_json_rpc_request(request: RpcRequest) -> Result<Option<Value>, String> {
-    match request.method.as_str() {
-        "initialize" => Ok(Some(json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": {
-                "tools": {
-                    "listChanged": false
-                }
-            },
-            "serverInfo": {
-                "name": "monobox-mcp",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }))),
-        "notifications/initialized" => Ok(None),
-        "ping" => Ok(Some(json!({}))),
-        "tools/list" => Ok(Some(json!({
-            "tools": tool_definitions()
-        }))),
-        "tools/call" => {
-            let params_value = request
-                .params
-                .ok_or_else(|| "Missing tools/call params.".to_string())?;
-            let params: ToolCallParams =
-                serde_json::from_value(params_value).map_err(|err| err.to_string())?;
-            let arguments = params.arguments.unwrap_or_else(|| json!({}));
-            let structured = call_tool(&params.name, &arguments)?;
-            Ok(Some(json!({
-                "content": [
-                    {
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&structured)
-                            .map_err(|err| err.to_string())?
-                    }
-                ],
-                "structuredContent": structured,
-                "isError": false
-            })))
-        }
-        _ => Err(format!("Method not found: {}", request.method)),
-    }
-}
-
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "get_setup_status",
             "description": "Return monobox setup state and storage paths.",
@@ -463,7 +409,12 @@ pub fn tool_definitions() -> Value {
                 "required": ["workspace_slug_name", "memo_slug_title"]
             }
         }
-    ])
+    ]);
+    for tool in tools.as_array_mut().unwrap() {
+        tool["annotations"] =
+            json!({"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false});
+    }
+    tools
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
@@ -693,151 +644,6 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         }
         _ => Err(format!("Unknown tool: {}", name)),
     }
-}
-
-fn handle_http_connection(mut stream: TcpStream, token: &str) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
-
-    let request_line = request_line.trim_end_matches(['\r', '\n']);
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or_default();
-
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<usize>().unwrap_or(0);
-            }
-        }
-    }
-
-    if path == format!("/mcp/{}/health", token) && method == "GET" {
-        write_http_json(
-            &mut stream,
-            200,
-            &json!({"ok": true, "protocolVersion": MCP_PROTOCOL_VERSION}),
-        )?;
-        return Ok(());
-    }
-
-    if path != format!("/mcp/{}", token) {
-        write_http_text(&mut stream, 404, "Not Found")?;
-        return Ok(());
-    }
-
-    if method != "POST" {
-        write_http_text(&mut stream, 405, "Method Not Allowed")?;
-        return Ok(());
-    }
-
-    let mut body = vec![0u8; content_length];
-    reader.read_exact(&mut body)?;
-
-    let request: RpcRequest = match serde_json::from_slice(&body) {
-        Ok(request) => request,
-        Err(err) => {
-            write_http_json(
-                &mut stream,
-                400,
-                &json!({"error": format!("Invalid JSON-RPC payload: {}", err)}),
-            )?;
-            return Ok(());
-        }
-    };
-
-    let request_id = request.id.clone();
-    match handle_json_rpc_request(request) {
-        Ok(Some(response)) => {
-            if let Some(id) = request_id {
-                write_http_json(
-                    &mut stream,
-                    200,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": response,
-                    }),
-                )?;
-            } else {
-                write_http_json(&mut stream, 202, &json!({"accepted": true}))?;
-            }
-        }
-        Ok(None) => {
-            write_http_text(&mut stream, 202, "")?;
-        }
-        Err(message) => {
-            let payload = match request_id {
-                Some(id) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": -32000,
-                        "message": message,
-                    }
-                }),
-                None => json!({
-                    "error": {
-                        "code": -32000,
-                        "message": message,
-                    }
-                }),
-            };
-            write_http_json(&mut stream, 200, &payload)?;
-        }
-    }
-
-    let _ = stream.shutdown(Shutdown::Both);
-    Ok(())
-}
-
-fn write_http_json(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
-    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-    write_http_response(stream, status, "application/json", &payload)
-}
-
-fn write_http_text(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
-    write_http_response(stream, status, "text/plain; charset=utf-8", body.as_bytes())
-}
-
-fn write_http_response(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        202 => "Accepted",
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        _ => "Internal Server Error",
-    };
-
-    write!(
-        stream,
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        status,
-        reason,
-        content_type,
-        body.len()
-    )?;
-    stream.write_all(body)?;
-    stream.flush()?;
-    Ok(())
 }
 
 fn load_app_config() -> Result<AppConfig, String> {
@@ -1227,3 +1033,7 @@ mod tests {
         assert!(shaped.get("context_text").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "mcp/transport_tests.rs"]
+mod transport_tests;
